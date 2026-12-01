@@ -12,17 +12,19 @@ import (
 // Lifecycle statuses. They are the machine-readable result of a watch round;
 // the CLI maps them to the documented exit codes.
 const (
-	StatusReady       = "ready"
-	StatusTimeout     = "timeout"
-	StatusHeadChanged = "head-changed"
-	StatusClosed      = "closed"
-	StatusError       = "error"
+	StatusReady          = "ready"
+	StatusTimeout        = "timeout"
+	StatusHeadChanged    = "head-changed"
+	StatusClosed         = "closed"
+	StatusError          = "error"
+	StatusWindowComplete = "window-complete"
 )
 
 // Wait modes.
 const (
-	WaitForAll = "all"
-	WaitForAny = "any"
+	WaitForAll    = "all"
+	WaitForAny    = "any"
+	WaitForWindow = "window"
 )
 
 // ResultVersion is the version of the lifecycle result object printed by the
@@ -34,6 +36,12 @@ const (
 	DefaultLifecycleTimeout = 30 * time.Minute
 	DefaultLifecyclePoll    = 30 * time.Second
 )
+
+// windowFinalFetchGrace bounds the single fresh final fetch a window round
+// performs once the polling deadline passes. It lets an event that landed in
+// the last poll interval (or a clock skew between the caller and the platform)
+// still be captured, without extending the documented wait unboundedly.
+const windowFinalFetchGrace = 30 * time.Second
 
 // errRoundDeadline wraps an observation error caused by the round deadline
 // itself, as distinct from a request-local timeout inside one fetch. The
@@ -94,9 +102,13 @@ type LifecycleConfig struct {
 	WaitFor        string
 	Timeout        time.Duration
 	Poll           time.Duration
-	Backend        EventBackend
-	Log            func(format string, args ...any)
-	Now            func() time.Time
+	// Since is the inclusive lower bound on event timestamps for a window
+	// round. A zero time means all/any mode: no time boundary is applied and
+	// the readiness early-exit stays active.
+	Since   time.Time
+	Backend EventBackend
+	Log     func(format string, args ...any)
+	Now     func() time.Time
 	// Sleep is the poll wait; tests replace it to advance a fake clock
 	// instantly. It must return false when interrupted, aborting the wait.
 	Sleep func(d time.Duration) bool
@@ -126,9 +138,15 @@ func ValidateLifecycleConfig(cfg LifecycleConfig) error {
 		}
 	}
 	switch cfg.WaitFor {
-	case WaitForAll, WaitForAny:
+	case WaitForAll, WaitForAny, WaitForWindow:
 	default:
-		return fmt.Errorf("lifecycle mode: --wait-for must be %q or %q, got %q", WaitForAll, WaitForAny, cfg.WaitFor)
+		return fmt.Errorf("lifecycle mode: --wait-for must be %q, %q or %q, got %q", WaitForAll, WaitForAny, WaitForWindow, cfg.WaitFor)
+	}
+	if cfg.WaitFor == WaitForWindow && cfg.Since.IsZero() {
+		return fmt.Errorf("lifecycle mode: window mode requires a --since time boundary")
+	}
+	if cfg.WaitFor != WaitForWindow && !cfg.Since.IsZero() {
+		return fmt.Errorf("lifecycle mode: --since requires window mode")
 	}
 	if cfg.Backend == nil {
 		return fmt.Errorf("lifecycle mode: no event backend")
@@ -157,6 +175,11 @@ func RunLifecycle(cfg LifecycleConfig) (LifecycleResult, error) {
 		cfg.Sleep = sleepReal
 	}
 	cfg.Authors = NormalizeAuthors(cfg.Authors)
+	if !cfg.Since.IsZero() {
+		// The boundary is stored and compared in one canonical form so that
+		// --since "…Z" and an equivalent offset notation are the same round.
+		cfg.Since = cfg.Since.UTC()
+	}
 
 	repoFull := cfg.Owner + "/" + cfg.Repo
 	result := LifecycleResult{
@@ -183,6 +206,9 @@ func RunLifecycle(cfg LifecycleConfig) (LifecycleResult, error) {
 		Head:     cfg.Head,
 		WaitFor:  cfg.WaitFor,
 		Authors:  cfg.Authors,
+	}
+	if !cfg.Since.IsZero() {
+		bind.Since = cfg.Since.Format(time.RFC3339Nano)
 	}
 
 	st, resumed, err := LoadState(cfg.StatePath)
@@ -276,15 +302,8 @@ func RunLifecycle(cfg LifecycleConfig) (LifecycleResult, error) {
 
 		consecutiveFailures = 0
 		observationErr = nil
-		changed := mergeEvents(st, events, cfg.Head, !st.BaselineComplete)
-		if !st.BaselineComplete {
-			st.BaselineComplete = true
-			st.BaselineAt = cfg.Now().UTC().Format(time.RFC3339Nano)
-			cfg.Log("- Baseline: %d pre-existing event(s) recorded; %d review(s) already on head %s",
-				len(st.Events), countBoundReviews(st), shortSHA(cfg.Head))
-		}
-		st.Polls++
-		if err := SaveState(cfg.StatePath, st, cfg.Now()); err != nil {
+		changed, err := recordObservation(cfg, st, events)
+		if err != nil {
 			return finishError(result, cfg, start, err)
 		}
 		if !armed {
@@ -298,15 +317,17 @@ func RunLifecycle(cfg LifecycleConfig) (LifecycleResult, error) {
 			cfg.Log("- Poll %d: %d new event(s) (%s elapsed)", st.Polls, changed, cfg.Now().Sub(start).Round(time.Second))
 		}
 
-		fillEvaluation(&result, st)
-		if ctx.Err() != nil || !cfg.Now().Before(deadline) {
-			break
-		}
-		if readySelected(result.WaitFor, result.Responded, result.Authors) {
-			result.Status = StatusReady
-			result.ElapsedMS = cfg.Now().Sub(start).Milliseconds()
-			cfg.Log("- Readiness reached: responded=%v outstanding=%v", result.Responded, result.Outstanding)
-			return result, nil
+		if cfg.WaitFor != WaitForWindow {
+			fillEvaluation(&result, st)
+			if ctx.Err() != nil || !cfg.Now().Before(deadline) {
+				break
+			}
+			if readySelected(result.WaitFor, result.Responded, result.Authors) {
+				result.Status = StatusReady
+				result.ElapsedMS = cfg.Now().Sub(start).Milliseconds()
+				cfg.Log("- Readiness reached: responded=%v outstanding=%v", result.Responded, result.Outstanding)
+				return result, nil
+			}
 		}
 
 		if !maybeSleep(cfg, cfg.Poll, deadline) {
@@ -320,6 +341,61 @@ func RunLifecycle(cfg LifecycleConfig) (LifecycleResult, error) {
 	if consecutiveFailures >= 3 {
 		return finishError(result, cfg, start, fmt.Errorf("three consecutive PR observation failures: %w", observationErr))
 	}
+	if cfg.WaitFor == WaitForWindow {
+		if ctx.Err() == nil && cfg.Now().Before(deadline) {
+			return finishError(result, cfg, start, errors.New("window interrupted before its deadline"))
+		}
+		// The window runs to the full timeout; the final head-bracketed
+		// fetch captures anything that landed in the last poll interval.
+		// It starts at the time boundary and extends the deadline by at most
+		// windowFinalFetchGrace. A failed final fetch is an incomplete
+		// observation: it is an error, not an empty or successful window.
+		fetchCtx, fetchCancel := context.WithTimeout(context.Background(), windowFinalFetchGrace)
+		defer fetchCancel()
+		before, preStatus, err := observe(fetchCtx, cfg)
+		if err != nil {
+			return finishError(result, cfg, start, fmt.Errorf("window final fetch: %w", err))
+		}
+		result.ObservedHead = before.Head
+		if preStatus != "" {
+			result.Status = preStatus
+			result.ElapsedMS = cfg.Now().Sub(start).Milliseconds()
+			return result, nil
+		}
+		fetched, err := cfg.Backend.Events(fetchCtx)
+		if err != nil {
+			return finishError(result, cfg, start, fmt.Errorf("window final fetch: %w", err))
+		}
+		after, afterStatus, err := observe(fetchCtx, cfg)
+		if err != nil {
+			return finishError(result, cfg, start, fmt.Errorf("window final fetch: %w", err))
+		}
+		if err := fetchCtx.Err(); err != nil {
+			return finishError(result, cfg, start, fmt.Errorf("window final fetch: %w", err))
+		}
+		result.ObservedHead = after.Head
+		if afterStatus != "" {
+			// Evidence is reported only against the verified exact head; a
+			// head move during the final fetch discards the fetch.
+			result.Status = afterStatus
+			result.ElapsedMS = cfg.Now().Sub(start).Milliseconds()
+			cfg.Log("- Head/state changed during the final window fetch (observed head %s); discarding the fetch",
+				shortSHA(after.Head))
+			return result, nil
+		}
+		if _, err := recordObservation(cfg, st, fetched); err != nil {
+			return finishError(result, cfg, start, err)
+		}
+		if !armed {
+			cfg.Log("review-watch: armed")
+		}
+		fillEvaluation(&result, st)
+		result.Status = StatusWindowComplete
+		result.ElapsedMS = cfg.Now().Sub(start).Milliseconds()
+		cfg.Log("- Window complete after %s: %d event(s) since %s (responded=%v)",
+			cfg.Timeout, len(result.Events), cfg.Since.Format(time.RFC3339), result.Responded)
+		return result, nil
+	}
 	// Only an observation aborted by the round deadline itself is a timeout:
 	// the backends wrap such errors with errRoundDeadline. A request-local
 	// timeout (the per-request 30s budget) is an ordinary fetch error even if
@@ -331,6 +407,20 @@ func RunLifecycle(cfg LifecycleConfig) (LifecycleResult, error) {
 	cfg.Log("- Timed out after %s; outstanding=%v (progress preserved in %s)",
 		cfg.Timeout, result.Outstanding, cfg.StatePath)
 	return result, nil
+}
+
+// recordObservation saves a successful head-bracketed poll. Only the first
+// durable observation is the baseline, including when it is the final read.
+func recordObservation(cfg LifecycleConfig, st *State, events []Event) (int, error) {
+	changed := mergeEvents(st, events, cfg.Head, !st.BaselineComplete, cfg.Since)
+	if !st.BaselineComplete {
+		st.BaselineComplete = true
+		st.BaselineAt = cfg.Now().UTC().Format(time.RFC3339Nano)
+		cfg.Log("- Baseline: %d pre-existing event(s) recorded; %d review(s) already on head %s",
+			len(st.Events), countBoundReviews(st), shortSHA(cfg.Head))
+	}
+	st.Polls++
+	return changed, SaveState(cfg.StatePath, st, cfg.Now())
 }
 
 // observe reads the authoritative snapshot and classifies it against the
@@ -355,7 +445,7 @@ func observe(ctx context.Context, cfg LifecycleConfig) (PullSnapshot, string, er
 // mergeEvents folds freshly fetched events into the durable state, assigning
 // the baseline flag and completion binding. It returns how many events were
 // new or refreshed, and never drops a previously collected event.
-func mergeEvents(st *State, events []Event, head string, baseline bool) int {
+func mergeEvents(st *State, events []Event, head string, baseline bool, since time.Time) int {
 	if st.Seen == nil {
 		st.Seen = map[string]bool{}
 	}
@@ -368,6 +458,12 @@ func mergeEvents(st *State, events []Event, head string, baseline bool) int {
 	for _, e := range events {
 		if e.ID == "" || e.Kind == "" {
 			continue
+		}
+		if !since.IsZero() {
+			at, err := time.Parse(time.RFC3339Nano, e.CreatedAt)
+			if err != nil || at.Before(since) {
+				continue
+			}
 		}
 		key := e.Key()
 

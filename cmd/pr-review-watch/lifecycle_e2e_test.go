@@ -92,6 +92,32 @@ func TestE2EReadyOnCurrentHeadReviews(t *testing.T) {
 	}
 }
 
+// TestE2EWindowCollectsUnselectedReviewers checks that a fast response from
+// every selected reviewer does not hide another reviewer's feedback.
+func TestE2EWindowCollectsUnselectedReviewers(t *testing.T) {
+	f := newE2EFixture(t,
+		"FAKE_GH_HEAD="+e2eHead,
+		"FAKE_GH_REVIEWS=alice=APPROVED="+e2eHead+",bob=COMMENTED="+e2eHead,
+		"FAKE_GH_ISSUE_COMMENTS=carol:42",
+	)
+	code, out := runWatchIn(t, f.bin, f.repoDir, f.env, f.args(e2eHead,
+		"--wait-for", "window", "--since", "2026-01-01T00:00:00Z")...)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0; output:\n%s", code, out)
+	}
+	result := decodeLifecycle(t, out)
+	if result.Status != "window-complete" || len(result.Responded) != 2 || result.ElapsedMS < 1500 {
+		t.Fatalf("expected a full 1500ms window despite both reviewers responding: %+v", result)
+	}
+	for _, event := range result.Events {
+		if event.Kind == review.EventKindIssueComment && event.Author == "carol" && event.ID == "42" &&
+			event.Baseline && event.Binding == review.BindingNone {
+			return
+		}
+	}
+	t.Fatalf("expected Carol's pre-arm summary without commit or stable-head binding: %+v", result.Events)
+}
+
 // TestE2ETimeoutPersistsProgress proves a timed-out round exits 2 and leaves a
 // resumable cursor rather than discarding collected evidence.
 func TestE2ETimeoutPersistsProgress(t *testing.T) {

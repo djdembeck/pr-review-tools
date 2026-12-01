@@ -19,6 +19,9 @@ func TestLifecycleRejectsInvalidArguments(t *testing.T) {
 		args []string
 	}{
 		{"bad wait-for", []string{"--wait-for", "most"}},
+		{"window without since", []string{"--wait-for", "window"}},
+		{"window with invalid since", []string{"--wait-for", "window", "--since", "HEAD"}},
+		{"since outside window", []string{"--since", "2026-01-01T00:00:00Z"}},
 		{"missing state value", []string{"--state"}},
 		{"missing head value", []string{"--head"}},
 		{"missing repo value", []string{"--repo"}},
