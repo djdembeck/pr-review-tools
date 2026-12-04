@@ -1538,3 +1538,197 @@ func TestWindowAcceptsLegacyV1State(t *testing.T) {
 		t.Fatalf("must retain the recorded reply and resume until bob responds: result=%+v err=%v", result, err)
 	}
 }
+
+// TestWindowFinalReadExcludesEventsAfterDeadline proves the polling deadline,
+// not the final-read grace, bounds the collection window: an event at the
+// deadline is included, and one posted after it is excluded even when the
+// final read returns it.
+func TestWindowFinalReadExcludesEventsAfterDeadline(t *testing.T) {
+	since := windowSince(0)
+	deadline := since.Add(5 * time.Minute)
+	comment := func(id string, at time.Time) Event {
+		return Event{ID: id, Kind: EventKindIssueComment, Author: "alice",
+			CreatedAt: at.UTC().Format(time.RFC3339)}
+	}
+	final := []Event{
+		comment("before-deadline", deadline.Add(-time.Second)),
+		comment("at-deadline", deadline),
+		comment("after-deadline", deadline.Add(time.Second)),
+	}
+	// Five polling fetches see nothing; the sixth (final) fetch carries all
+	// three events.
+	b := &fakeBackend{events: [][]Event{nil, nil, nil, nil, nil, final}}
+	cfg, _, _ := newWindowTestConfig(t, b, since, "alice")
+
+	result, err := RunLifecycle(cfg)
+	if err != nil || result.Status != StatusWindowComplete {
+		t.Fatalf("window round: status=%q err=%v", result.Status, err)
+	}
+	got := map[string]bool{}
+	for _, e := range result.Events {
+		got[e.ID] = true
+	}
+	if !got["before-deadline"] || !got["at-deadline"] {
+		t.Fatalf("in-window events missing from %v", result.Events)
+	}
+	if got["after-deadline"] {
+		t.Fatalf("an event posted after the deadline must be excluded: %v", result.Events)
+	}
+}
+
+// TestWindowDeadlineCancellationRunsFinalRead proves a poll canceled by the
+// window's own deadline is not a third observation failure: after two genuine
+// failures the final read still runs and can complete the window. All/any mode
+// keeps counting the sentinel as a failure.
+func TestWindowDeadlineCancellationRunsFinalRead(t *testing.T) {
+	t.Run("window runs the final read", func(t *testing.T) {
+		since := windowSince(0)
+		late := Event{ID: "late", Kind: EventKindIssueComment, Author: "alice",
+			CreatedAt: since.Add(90 * time.Second).UTC().Format(time.RFC3339)}
+		b := &fakeBackend{events: [][]Event{{late}}}
+		cfg, _, _ := newWindowTestConfig(t, b, since, "alice")
+		calls := 0
+		b.onEvents = func(context.Context) error {
+			calls++
+			switch calls {
+			case 1, 2:
+				return errors.New("transient api failure")
+			case 3:
+				return fmt.Errorf("gh request aborted by round deadline: %w: %w", context.DeadlineExceeded, errRoundDeadline)
+			}
+			return nil
+		}
+		result, err := RunLifecycle(cfg)
+		if err != nil || result.Status != StatusWindowComplete {
+			t.Fatalf("status=%q err=%v; the window deadline must not consume the third failure", result.Status, err)
+		}
+		if calls != 4 {
+			t.Fatalf("event fetch calls = %d, want two failures, the canceled attempt and the final read", calls)
+		}
+		if len(result.Events) != 1 || result.Events[0].ID != late.ID {
+			t.Fatalf("the final read must still collect evidence: %v", result.Events)
+		}
+	})
+
+	t.Run("all mode keeps the failure", func(t *testing.T) {
+		b := &fakeBackend{}
+		cfg, _, _ := newTestConfig(t, b, "alice")
+		calls := 0
+		b.onEvents = func(context.Context) error {
+			calls++
+			switch calls {
+			case 1, 2:
+				return errors.New("transient api failure")
+			case 3:
+				return fmt.Errorf("aborted: %w", errRoundDeadline)
+			}
+			return nil
+		}
+		result, err := RunLifecycle(cfg)
+		if err == nil || result.Status != StatusError || !strings.Contains(err.Error(), "three consecutive") {
+			t.Fatalf("all mode must keep the three-failure rule: result=%+v err=%v", result, err)
+		}
+	})
+}
+
+// TestWindowIncompletePaginationIsError proves a truncated GitHub read makes
+// the final read fail instead of reporting window-complete.
+func TestWindowIncompletePaginationIsError(t *testing.T) {
+	backend := githubEventBackend{owner: "o", repo: "r", pr: 1, strictPagination: true}
+	backend.runGHFn = func(_ context.Context, args []string, _ time.Duration) (string, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "headRefOid"):
+			return `{"data":{"repository":{"pullRequest":{"headRefOid":"` + testHead + `","state":"OPEN"}}}}`, nil
+		case strings.Contains(joined, "reviews(first"):
+			return githubReviewsPage("", true, "r1"), nil
+		default:
+			return "", fmt.Errorf("unexpected gh call: %s", joined)
+		}
+	}
+	cfg, _, _ := newWindowTestConfig(t, backend, windowSince(0), "alice")
+	cfg.Timeout = time.Minute
+	cfg.Poll = time.Minute
+
+	result, err := RunLifecycle(cfg)
+	if err == nil || result.Status != StatusError {
+		t.Fatalf("a truncated final read must be an error, got status=%q err=%v", result.Status, err)
+	}
+	if !strings.Contains(result.Error, "window final fetch") || !strings.Contains(result.Error, "observation incomplete") {
+		t.Fatalf("error must name the incomplete final fetch: %q", result.Error)
+	}
+}
+
+// TestWindowResumeKeepsSavedEvidencePastCutoff proves a shorter resumed window
+// never reclassifies evidence already saved in the cursor, even when its
+// timestamp falls past the new deadline.
+func TestWindowResumeKeepsSavedEvidencePastCutoff(t *testing.T) {
+	since := windowSince(0)
+	saved := Event{ID: "saved", Kind: EventKindIssueComment, Author: "alice",
+		CreatedAt: windowSince(8 * time.Minute).UTC().Format(time.RFC3339)}
+	b := &fakeBackend{events: [][]Event{{saved}}}
+	cfg, clock, statePath := newWindowTestConfig(t, b, since, "alice")
+	clock.now = windowSince(time.Minute)
+	cfg.Timeout = time.Minute
+	cfg.Poll = time.Minute
+
+	st := NewState(StateBinding{
+		Platform: PlatformGitHub, Repo: "owner/repo", PR: 1, Head: testHead,
+		WaitFor: WaitForWindow, Authors: []string{"alice"},
+		Since: since.UTC().Format(time.RFC3339Nano),
+	}, nil, clock.Now())
+	st.BaselineComplete = true
+	st.BaselineAt = clock.Now().UTC().Format(time.RFC3339Nano)
+	st.Events = []Event{saved}
+	st.Seen = map[string]bool{saved.Key(): true}
+	if err := SaveState(statePath, st, clock.Now()); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	result, err := RunLifecycle(cfg)
+	if err != nil || result.Status != StatusWindowComplete {
+		t.Fatalf("resumed window: status=%q err=%v", result.Status, err)
+	}
+	if len(result.Events) != 1 || result.Events[0].ID != saved.ID {
+		t.Fatalf("saved evidence must survive a shorter resumed cutoff: %v", result.Events)
+	}
+}
+
+// TestWindowUndatedEventPolicy proves a pending review without a submission
+// time is skipped silently, while any other undated or unparseable event is
+// skipped with one diagnostic per round instead of being dropped silently or
+// treated as dated.
+func TestWindowUndatedEventPolicy(t *testing.T) {
+	since := windowSince(0)
+	pending := Event{ID: "p1", Kind: EventKindReview, Author: "alice", State: ReviewStatePending}
+	undated := Event{ID: "c1", Kind: EventKindIssueComment, Author: "alice"}
+	unparseable := Event{ID: "c2", Kind: EventKindIssueComment, Author: "alice", CreatedAt: "not-a-time"}
+	inWindow := Event{ID: "c3", Kind: EventKindIssueComment, Author: "alice",
+		CreatedAt: since.Add(30 * time.Second).UTC().Format(time.RFC3339)}
+	b := &fakeBackend{events: [][]Event{{pending, undated, unparseable, inWindow}}}
+	cfg, _, _ := newWindowTestConfig(t, b, since, "alice")
+	cfg.Timeout = time.Minute
+	cfg.Poll = time.Minute
+	var logs []string
+	cfg.Log = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+
+	result, err := RunLifecycle(cfg)
+	if err != nil || result.Status != StatusWindowComplete {
+		t.Fatalf("window round: status=%q err=%v", result.Status, err)
+	}
+	if len(result.Events) != 1 || result.Events[0].ID != inWindow.ID {
+		t.Fatalf("only the dated in-window event belongs in the result: %v", result.Events)
+	}
+	skipped := 0
+	for _, line := range logs {
+		if strings.Contains(line, "Skipped") {
+			skipped++
+		}
+		if strings.Contains(line, " p1 ") {
+			t.Fatalf("a pending review must be skipped without a diagnostic: %q", line)
+		}
+	}
+	if skipped != 2 {
+		t.Fatalf("want one diagnostic each for the undated and unparseable events, got %d: %v", skipped, logs)
+	}
+}

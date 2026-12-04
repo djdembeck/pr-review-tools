@@ -34,9 +34,11 @@
 // collector for a post-publication window: it keeps every event whose
 // timestamp is at or after --since (from any author, not just the selected
 // responders) and always runs to the full --timeout, so it reports what landed
-// in the window even when every author answered early or none answered. After
-// the polling deadline it performs one fresh, head-bracketed final fetch and
-// reports status "window-complete" with exit 0; a failed final fetch is an
+// in the window even when every author answered early or none answered. The
+// polling deadline is the inclusive upper bound, so the final read's 30-second
+// grace is I/O budget, not extra collection time. After the polling deadline
+// it performs one fresh, head-bracketed final fetch and reports status
+// "window-complete" with exit 0; a failed or incomplete final fetch is an
 // error, never an empty or successful window.
 //
 // Exit codes legacy mode: 0 = new review comment found; 1 = usage/setup/fetch
@@ -113,9 +115,11 @@ stderr. The marker "review-watch: armed" appears once the baseline is durable,
 so CI may start before the reviewers respond.
 
 Window mode (--wait-for window --since RFC3339) collects every event whose
-timestamp is at or after --since, from any author, and runs to the full
---timeout; it then does one final head-bracketed fetch and reports status
-"window-complete" with exit 0. A failed final fetch is an error, not empty.
+timestamp is at or after --since and at or before the polling deadline, from
+any author, and runs to the full --timeout; it then does one final
+head-bracketed fetch and reports status "window-complete" with exit 0. A
+failed or incomplete final fetch is an error, not empty. Undated events other
+than pending reviews are skipped with a diagnostic.
 
 Exit codes (legacy):    0 = new review comment found; 1 = usage/setup/fetch error; 2 = timed out.
 Exit codes (lifecycle): 0 = ready or window-complete; 1 = setup/fetch/state error; 2 = timed out; 3 = head changed; 4 = PR closed.`
@@ -575,7 +579,7 @@ func runLifecycleMode(opts watchOptions) int {
 	envelope.Platform = platform
 	envelope.Repo = owner + "/" + repo
 
-	backend, err := review.NewEventBackend(platform, owner, repo, opts.pr)
+	backend, err := review.NewEventBackend(platform, owner, repo, opts.pr, opts.waitFor == review.WaitForWindow)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return emitSetupError(envelope, err)

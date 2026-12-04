@@ -38,9 +38,10 @@ const (
 )
 
 // windowFinalFetchGrace bounds the single fresh final fetch a window round
-// performs once the polling deadline passes. It lets an event that landed in
-// the last poll interval (or a clock skew between the caller and the platform)
-// still be captured, without extending the documented wait unboundedly.
+// performs once the polling deadline passes. It is an I/O budget only: it
+// lets a read that is already in progress finish, but it never extends the
+// collection window. Events timestamped after the polling deadline are
+// outside the fixed window and are rejected by the window admission cutoff.
 const windowFinalFetchGrace = 30 * time.Second
 
 // errRoundDeadline wraps an observation error caused by the round deadline
@@ -228,8 +229,18 @@ func RunLifecycle(cfg LifecycleConfig) (LifecycleResult, error) {
 	}
 
 	deadline := start.Add(cfg.Timeout)
+	// The polling deadline is also the inclusive upper bound of the fixed
+	// window. The final-read grace below is I/O budget only and never widens
+	// this cutoff.
+	window := windowAdmission{
+		since:  cfg.Since,
+		cutoff: deadline,
+		log:    cfg.Log,
+		warned: map[string]bool{},
+	}
 	consecutiveFailures := 0
 	var observationErr error
+	windowAborted := false
 	armed := false
 	// Use a real duration, not an injected clock timestamp, for cancellation.
 	ctx, cancel := context.WithTimeout(context.Background(), max(time.Duration(0), deadline.Sub(cfg.Now())))
@@ -238,6 +249,11 @@ func RunLifecycle(cfg LifecycleConfig) (LifecycleResult, error) {
 	for ctx.Err() == nil && cfg.Now().Before(deadline) {
 		snapshot, status, err := observe(ctx, cfg)
 		if err != nil {
+			if windowDeadlineAbort(cfg, err) {
+				windowAborted = true
+				cfg.Log("- Observation canceled by the window deadline; running the final read")
+				break
+			}
 			observationErr = err
 			consecutiveFailures++
 			cfg.Log("- Observation failed: %v (keeping cursor; failure %d/3)", err, consecutiveFailures)
@@ -266,6 +282,11 @@ func RunLifecycle(cfg LifecycleConfig) (LifecycleResult, error) {
 
 		events, err := cfg.Backend.Events(ctx)
 		if err != nil {
+			if windowDeadlineAbort(cfg, err) {
+				windowAborted = true
+				cfg.Log("- Event fetch canceled by the window deadline; running the final read")
+				break
+			}
 			observationErr = err
 			consecutiveFailures++
 			cfg.Log("- Event fetch failed: %v (keeping cursor; failure %d/3)", err, consecutiveFailures)
@@ -278,6 +299,11 @@ func RunLifecycle(cfg LifecycleConfig) (LifecycleResult, error) {
 		// must never be credited to the old head.
 		after, statusAfter, err := observe(ctx, cfg)
 		if err != nil {
+			if windowDeadlineAbort(cfg, err) {
+				windowAborted = true
+				cfg.Log("- Post-fetch observation canceled by the window deadline; running the final read")
+				break
+			}
 			observationErr = err
 			consecutiveFailures++
 			cfg.Log("- Post-fetch observation failed: %v (keeping cursor; failure %d/3)", err, consecutiveFailures)
@@ -302,7 +328,7 @@ func RunLifecycle(cfg LifecycleConfig) (LifecycleResult, error) {
 
 		consecutiveFailures = 0
 		observationErr = nil
-		changed, err := recordObservation(cfg, st, events)
+		changed, err := recordObservation(cfg, st, events, window)
 		if err != nil {
 			return finishError(result, cfg, start, err)
 		}
@@ -342,7 +368,7 @@ func RunLifecycle(cfg LifecycleConfig) (LifecycleResult, error) {
 		return finishError(result, cfg, start, fmt.Errorf("three consecutive PR observation failures: %w", observationErr))
 	}
 	if cfg.WaitFor == WaitForWindow {
-		if ctx.Err() == nil && cfg.Now().Before(deadline) {
+		if !windowAborted && ctx.Err() == nil && cfg.Now().Before(deadline) {
 			return finishError(result, cfg, start, errors.New("window interrupted before its deadline"))
 		}
 		// The window runs to the full timeout; the final head-bracketed
@@ -383,7 +409,7 @@ func RunLifecycle(cfg LifecycleConfig) (LifecycleResult, error) {
 				shortSHA(after.Head))
 			return result, nil
 		}
-		if _, err := recordObservation(cfg, st, fetched); err != nil {
+		if _, err := recordObservation(cfg, st, fetched, window); err != nil {
 			return finishError(result, cfg, start, err)
 		}
 		if !armed {
@@ -409,10 +435,71 @@ func RunLifecycle(cfg LifecycleConfig) (LifecycleResult, error) {
 	return result, nil
 }
 
+// windowDeadlineAbort reports whether the round deadline, rather than a
+// backend failure, ended an in-flight window observation. The final read must
+// still run in that case; only all/any mode treats the sentinel as an ordinary
+// observation failure.
+func windowDeadlineAbort(cfg LifecycleConfig, err error) bool {
+	return cfg.WaitFor == WaitForWindow && errors.Is(err, errRoundDeadline)
+}
+
+// windowAdmission is the inclusive time window of a window round: since is the
+// lower bound and cutoff the upper bound, so an event posted exactly at either
+// edge is inside. A zero since means the round has no time boundary (all/any
+// mode), and every event is admitted.
+//
+// It also deduplicates undated-event diagnostics per round, so a long window
+// does not repeat the same warning on every poll.
+type windowAdmission struct {
+	since  time.Time
+	cutoff time.Time
+	log    func(format string, args ...any)
+	warned map[string]bool
+}
+
+// admits reports whether e belongs inside the fixed window. A pending review
+// without a submission time is never in-window and never completes anyone, so
+// it is skipped silently. Any other undated event could be reportable evidence,
+// so it is skipped with an explicit diagnostic rather than dropped silently or
+// misreported as dated.
+func (a windowAdmission) admits(e Event) bool {
+	if a.since.IsZero() {
+		return true
+	}
+	if e.CreatedAt == "" {
+		if e.Kind == EventKindReview && NormalizeReviewState(e.State) == ReviewStatePending {
+			return false
+		}
+		a.warn(e, "no timestamp")
+		return false
+	}
+	at, err := time.Parse(time.RFC3339Nano, e.CreatedAt)
+	if err != nil {
+		a.warn(e, "an unparseable timestamp")
+		return false
+	}
+	return !at.Before(a.since) && !at.After(a.cutoff)
+}
+
+// warn emits one diagnostic per skipped event per round.
+func (a windowAdmission) warn(e Event, why string) {
+	key := e.Key()
+	if a.warned != nil {
+		if a.warned[key] {
+			return
+		}
+		a.warned[key] = true
+	}
+	if a.log != nil {
+		a.log("- Skipped %s %s by %s: it has %s, so it cannot be placed inside the fixed window",
+			e.Kind, e.ID, e.Author, why)
+	}
+}
+
 // recordObservation saves a successful head-bracketed poll. Only the first
 // durable observation is the baseline, including when it is the final read.
-func recordObservation(cfg LifecycleConfig, st *State, events []Event) (int, error) {
-	changed := mergeEvents(st, events, cfg.Head, !st.BaselineComplete, cfg.Since)
+func recordObservation(cfg LifecycleConfig, st *State, events []Event, window windowAdmission) (int, error) {
+	changed := mergeEvents(st, events, cfg.Head, !st.BaselineComplete, window)
 	if !st.BaselineComplete {
 		st.BaselineComplete = true
 		st.BaselineAt = cfg.Now().UTC().Format(time.RFC3339Nano)
@@ -444,8 +531,10 @@ func observe(ctx context.Context, cfg LifecycleConfig) (PullSnapshot, string, er
 
 // mergeEvents folds freshly fetched events into the durable state, assigning
 // the baseline flag and completion binding. It returns how many events were
-// new or refreshed, and never drops a previously collected event.
-func mergeEvents(st *State, events []Event, head string, baseline bool, since time.Time) int {
+// new or refreshed, and never drops a previously collected event: the window
+// filter applies only to freshly fetched candidates, so evidence already saved
+// in the cursor is never reclassified by a later (or shorter) cutoff.
+func mergeEvents(st *State, events []Event, head string, baseline bool, window windowAdmission) int {
 	if st.Seen == nil {
 		st.Seen = map[string]bool{}
 	}
@@ -459,11 +548,8 @@ func mergeEvents(st *State, events []Event, head string, baseline bool, since ti
 		if e.ID == "" || e.Kind == "" {
 			continue
 		}
-		if !since.IsZero() {
-			at, err := time.Parse(time.RFC3339Nano, e.CreatedAt)
-			if err != nil || at.Before(since) {
-				continue
-			}
+		if !window.admits(e) {
+			continue
 		}
 		key := e.Key()
 

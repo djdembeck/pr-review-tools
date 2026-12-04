@@ -527,7 +527,7 @@ func TestForgejoBackendTimeoutIsExplicit(t *testing.T) {
 // TestNewEventBackend covers platform dispatch and the unknown-platform error.
 func TestNewEventBackend(t *testing.T) {
 	for _, p := range []Platform{PlatformGitHub, PlatformForgejo} {
-		backend, err := NewEventBackend(p, "o", "r", 1)
+		backend, err := NewEventBackend(p, "o", "r", 1, false)
 		if err != nil {
 			t.Fatalf("%s: %v", p, err)
 		}
@@ -535,8 +535,15 @@ func TestNewEventBackend(t *testing.T) {
 			t.Fatalf("%s: nil backend", p)
 		}
 	}
-	if _, err := NewEventBackend("gitlab", "o", "r", 1); err == nil {
+	if _, err := NewEventBackend("gitlab", "o", "r", 1, false); err == nil {
 		t.Fatal("an unsupported platform must error")
+	}
+	strict, err := NewEventBackend(PlatformGitHub, "o", "r", 1, true)
+	if err != nil {
+		t.Fatalf("github strict backend: %v", err)
+	}
+	if gh, ok := strict.(githubEventBackend); !ok || !gh.strictPagination {
+		t.Fatalf("window mode must build a strict GitHub backend, got %#v", strict)
 	}
 }
 

@@ -17,6 +17,10 @@ const DefaultRequestTimeout = 30 * time.Second
 // eventPageSize is the page size used for every paginated event read.
 const eventPageSize = 100
 
+// maxEventPages is the safety cap on a paginated GraphQL event read. Reaching
+// it with an advertised next page is an incomplete observation.
+const maxEventPages = 50
+
 // GITHUB_EVENTS_SNAPSHOT_QUERY reads the authoritative head and state of a PR.
 const GITHUB_EVENTS_SNAPSHOT_QUERY = `query($owner: String!, $repo: String!, $pr: Int!) {
   repository(owner: $owner, name: $repo) {
@@ -135,7 +139,36 @@ type githubEventBackend struct {
 	repo    string
 	pr      int
 	timeout time.Duration
-	runGHFn func(ctx context.Context, args []string, timeout time.Duration) (string, error)
+	// strictPagination makes a truncated reviews or review-threads read an
+	// error instead of a partial result. Window mode requires it, because a
+	// partial read must never produce window-complete. All/any mode keeps the
+	// legacy partial read.
+	strictPagination bool
+	runGHFn          func(ctx context.Context, args []string, timeout time.Duration) (string, error)
+}
+
+// nextPage validates one GraphQL page against the pagination contract and
+// returns the cursor for the next page. done reports that the connection is
+// exhausted. Strict (window) mode fails closed when the page advertises more
+// data without a usable, advancing cursor; legacy mode returns the partial
+// read as before.
+func (b githubEventBackend) nextPage(what, cursor string, pi ghPageInfo) (next string, done bool, err error) {
+	if !pi.HasNextPage {
+		return "", true, nil
+	}
+	if !b.strictPagination {
+		if pi.EndCursor == "" {
+			return "", true, nil
+		}
+		return pi.EndCursor, false, nil
+	}
+	if pi.EndCursor == "" {
+		return "", false, fmt.Errorf("github %s pagination: hasNextPage is true but endCursor is empty; observation incomplete", what)
+	}
+	if pi.EndCursor == cursor {
+		return "", false, fmt.Errorf("github %s pagination: cursor %q did not advance; observation incomplete", what, cursor)
+	}
+	return pi.EndCursor, false, nil
 }
 
 // Snapshot returns the authoritative PR head and open/merged state.
@@ -246,7 +279,7 @@ func (b githubEventBackend) reviews(ctx context.Context) ([]Event, error) {
 	}
 	var out []Event
 	cursor := ""
-	for range 50 {
+	for range maxEventPages {
 		args := []string{
 			"api", "graphql",
 			"-F", "query=" + GITHUB_EVENTS_REVIEWS_QUERY,
@@ -313,10 +346,17 @@ func (b githubEventBackend) reviews(ctx context.Context) ([]Event, error) {
 				Binding:   BindingNone,
 			})
 		}
-		if !conn.PageInfo.HasNextPage || conn.PageInfo.EndCursor == "" {
-			break
+		next, done, err := b.nextPage("reviews", cursor, conn.PageInfo)
+		if err != nil {
+			return nil, err
 		}
-		cursor = conn.PageInfo.EndCursor
+		if done {
+			return out, nil
+		}
+		cursor = next
+	}
+	if b.strictPagination {
+		return nil, fmt.Errorf("github reviews pagination exceeded %d pages; observation incomplete", maxEventPages)
 	}
 	return out, nil
 }
@@ -344,7 +384,7 @@ func (b githubEventBackend) threadRoots(ctx context.Context) ([]Event, error) {
 	}
 	var out []Event
 	cursor := ""
-	for range 50 {
+	for range maxEventPages {
 		args := []string{
 			"api", "graphql",
 			"-F", "query=" + GITHUB_EVENTS_THREAD_ROOTS_QUERY,
@@ -425,10 +465,17 @@ func (b githubEventBackend) threadRoots(ctx context.Context) ([]Event, error) {
 				Binding:   BindingNone,
 			})
 		}
-		if !conn.PageInfo.HasNextPage || conn.PageInfo.EndCursor == "" {
-			break
+		next, done, err := b.nextPage("review threads", cursor, conn.PageInfo)
+		if err != nil {
+			return nil, err
 		}
-		cursor = conn.PageInfo.EndCursor
+		if done {
+			return out, nil
+		}
+		cursor = next
+	}
+	if b.strictPagination {
+		return nil, fmt.Errorf("github review threads pagination exceeded %d pages; observation incomplete", maxEventPages)
 	}
 	return out, nil
 }

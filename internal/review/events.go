@@ -93,10 +93,19 @@ type EventBackend interface {
 }
 
 // NewEventBackend builds the platform backend used by lifecycle watching.
-func NewEventBackend(platform Platform, owner, repo string, pr int) (EventBackend, error) {
+// requireCompletePagination makes an incomplete GitHub paginated read an
+// error; window mode sets it because a partial read must never produce
+// window-complete. All/any mode keeps the legacy lenient read. Forgejo already
+// fails closed on its page cap.
+func NewEventBackend(platform Platform, owner, repo string, pr int, requireCompletePagination bool) (EventBackend, error) {
 	switch platform {
 	case PlatformGitHub:
-		return githubEventBackend{owner: owner, repo: repo, pr: pr}, nil
+		return githubEventBackend{
+			owner:            owner,
+			repo:             repo,
+			pr:               pr,
+			strictPagination: requireCompletePagination,
+		}, nil
 	case PlatformForgejo:
 		return forgejoEventBackend{owner: owner, repo: repo, pr: pr}, nil
 	default:
