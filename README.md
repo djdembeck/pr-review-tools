@@ -144,13 +144,13 @@ bin/pr-review-watch 123 \
   --timeout 30m --poll 30s
 ```
 
-`--state`, `--head`, `--repo`, and `--authors` are required. `--wait-for all|any` defaults to `all`; `any` is an explicit opt-in. `--trusted-authors` stays a **separate** trust list for agent prompts and is never implied by `--authors`. Authors are matched by exact, case-insensitive login; there is no substring or `*bot` matching. Defaults in this mode are a 30m total wait and a 30s poll; each network request also has its own 30s deadline.
+`--state`, `--head`, `--repo`, and `--authors` are required. `--wait-for` defaults to `all`. Use `any` for the first response or `window` for a fixed collection period. `--trusted-authors` stays a **separate** trust list for agent prompts and is never implied by `--authors`. Authors are matched by exact, case-insensitive login; there is no substring or `*bot` matching. Defaults in this mode are a 30m total wait and a 30s poll; each network request also has its own 30s deadline.
 
 Exit codes:
 
 | Code | Meaning |
 |---|---|
-| `0` | `ready` — the wait condition was satisfied |
+| `0` | `ready` for `all` or `any`; `window-complete` after a successful final read in `window` mode |
 | `1` | setup, fetch, or state error (including a rejected state file) |
 | `2` | `timeout` — the deadline passed; progress is preserved |
 | `3` | `head-changed` — the PR head is no longer the requested `--head` |
@@ -200,6 +200,12 @@ stdout is a single versioned JSON object, printed in every outcome (including er
 
 Pending and dismissed reviews never count. Inline comments are collected as evidence but never complete an author — one comment in a multi-comment review does not prove the review finished. Approval state, CI status, and thread resolution are **not** readiness. Comment bodies are stored verbatim and never executed.
 
+**Fixed collection window.** Use `--wait-for window --since <RFC3339 timestamp>` with `--events` to collect feedback without waiting for specific reviewers to finish. Set `--since` to the publication timestamp to include comments that arrive before the watcher starts. The timestamp is inclusive and required in this mode. Other modes do not accept `--since`.
+
+The watcher collects typed events from any author. `--authors` identifies the reviewers to track in `responded` and `outstanding`; neither field controls when the window ends. Use `events` for the collected feedback. When `--timeout` elapses, the watcher makes one single-shot final read with up to 30 seconds to finish. That grace is an I/O budget, not extra collection time: the polling deadline is the inclusive upper bound of the window, so an event timestamped at the deadline is included and one posted later is excluded even when the final read sees it. A closed PR, changed head, or observation error can still end the watch early. An incomplete final read is an error, not an empty successful window. On GitHub, an incomplete paginated read (the 50-page cap with more pages advertised, or a missing or non-advancing cursor) is an error in this mode.
+
+A pending review has no submission timestamp, so it is never in-window and is skipped. Any other event with a missing or unparseable timestamp cannot be placed in the window: it is skipped with a stderr diagnostic rather than dropped silently or reported as dated.
+
 **Durability and resume.** The state file is the cursor: it binds to platform, repository, PR, head, `--authors`, and `--wait-for`, and it stores collected events, seen IDs, and the poll count. It is written atomically (temp file, fsync, rename) with mode `0600`, and contains no tokens or headers.
 
 - The baseline is captured and durably saved **before** the first wait proceeds; the tool prints `review-watch: armed` on stderr only after that save. Start CI (or any other head-moving work) on that marker, not before.
@@ -207,7 +213,7 @@ Pending and dismissed reviews never count. Inline comments are collected as evid
 - A malformed, symlinked, group/other-writable, foreign-owner, wrong-version, or differently-bound state file is a hard error (exit `1`). The file is never silently reset or rewritten. To start watching a new head, use a **new** state path per round, e.g. `round-<n>-<head7>.json`.
 - The head is read before and after every event fetch. Events collected across a head move are discarded rather than credited to the old head, and the round ends as `head-changed`.
 - Transient API failures are retried with the cursor intact; three consecutive failed observations stop with error (`1`), rather than waiting out missing CLI/authentication setup. A round with only API failures also reports error, not missing reviews.
-- `--timeout` bounds the whole round, including in-flight paginated HTTP/CLI reads. Deadline-expired observations never report ready. `observedHead` reports the last successfully read head, including on ready, timeout, and later errors.
+- In `all` and `any` modes, `--timeout` bounds the whole round, including in-flight paginated HTTP/CLI reads. Deadline-expired observations never report ready. In `window` mode, it marks the start of the final read and the inclusive end of the collected window: a resumed or final read never admits a later timestamp. Resume a window with the same `--since` timestamp; evidence already saved in the cursor is never reclassified by a different deadline. `observedHead` reports the last successfully read head, including on ready, timeout, and later errors.
 - Forgejo review and conversation pagination continues until an empty page, even when the server clamps the requested page size. Hitting the 50-page safety cap is an incomplete-observation error, never partial readiness.
 
 On GitHub this mode uses the `gh` CLI (GraphQL for head state, reviews, and review threads; the REST paginated issue-comment endpoint). On Forgejo it uses the REST API with `FORGEJO_URL`/`FORGEJO_TOKEN`, reading review `state`/`dismissed`/`commit_id`/`submitted_at`, per-review inline comments, and top-level issue comments. `--repo` selects the receiving repository; the platform is still detected from the `origin` remote, so a watch cannot be redirected to another host by the flag. All subprocess calls use argument vectors, never shell strings.

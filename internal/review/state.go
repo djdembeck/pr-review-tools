@@ -19,21 +19,25 @@ const StateVersion = 1
 // It stores evidence and cursor data only: no tokens, no headers, no raw auth
 // responses.
 type State struct {
-	Version          int             `json:"version"`
-	Platform         Platform        `json:"platform"`
-	Repo             string          `json:"repo"`
-	PR               int             `json:"pr"`
-	Head             string          `json:"head"`
-	WaitFor          string          `json:"waitFor"`
-	Authors          []string        `json:"authors"`
-	TrustedAuthors   []string        `json:"trustedAuthors,omitempty"`
-	BaselineComplete bool            `json:"baselineComplete"`
-	BaselineAt       string          `json:"baselineAt,omitempty"`
-	Events           []Event         `json:"events"`
-	Seen             map[string]bool `json:"seen"`
-	Polls            int             `json:"polls"`
-	CreatedAt        string          `json:"createdAt,omitempty"`
-	UpdatedAt        string          `json:"updatedAt,omitempty"`
+	Version          int      `json:"version"`
+	Platform         Platform `json:"platform"`
+	Repo             string   `json:"repo"`
+	PR               int      `json:"pr"`
+	Head             string   `json:"head"`
+	WaitFor          string   `json:"waitFor"`
+	Authors          []string `json:"authors"`
+	TrustedAuthors   []string `json:"trustedAuthors,omitempty"`
+	BaselineComplete bool     `json:"baselineComplete"`
+	BaselineAt       string   `json:"baselineAt,omitempty"`
+	// Since is the normalized (UTC RFC3339) time boundary of a window-mode
+	// round. It is empty for all/any rounds; old v1 fixtures that predate
+	// window mode load as "" and keep the all/any encoding unchanged.
+	Since     string          `json:"since,omitempty"`
+	Events    []Event         `json:"events"`
+	Seen      map[string]bool `json:"seen"`
+	Polls     int             `json:"polls"`
+	CreatedAt string          `json:"createdAt,omitempty"`
+	UpdatedAt string          `json:"updatedAt,omitempty"`
 }
 
 // StateBinding is the identity a state file must match to be reused.
@@ -44,6 +48,10 @@ type StateBinding struct {
 	Head     string
 	WaitFor  string
 	Authors  []string
+	// Since is the normalized time boundary for a window-mode round. It is
+	// empty for all/any rounds, so mixing a window cursor with a legacy one
+	// (or two window cursors with different boundaries) is a binding error.
+	Since string
 }
 
 // StateError reports a durable-state problem that must abort the round. It is
@@ -72,6 +80,7 @@ func NewState(bind StateBinding, trusted []string, now time.Time) *State {
 		WaitFor:        bind.WaitFor,
 		Authors:        append([]string(nil), bind.Authors...),
 		TrustedAuthors: append([]string(nil), trusted...),
+		Since:          bind.Since,
 		Events:         []Event{},
 		Seen:           map[string]bool{},
 		CreatedAt:      stamp,
@@ -147,6 +156,12 @@ func (s *State) ValidateBinding(bind StateBinding) error {
 	}
 	if !sameAuthorSet(s.Authors, bind.Authors) {
 		problems = append(problems, fmt.Sprintf("authors %v != %v", s.Authors, bind.Authors))
+	}
+	// The time boundary is part of the round identity: a window cursor must
+	// not be resumed with a different --since, and a legacy all/any cursor
+	// (no boundary) must not be reused for a window round.
+	if s.Since != bind.Since {
+		problems = append(problems, fmt.Sprintf("since %q != %q", s.Since, bind.Since))
 	}
 	if len(problems) > 0 {
 		return &StateError{Msg: "does not match this round (" + strings.Join(problems, "; ") + "); start a new state path for a different round"}

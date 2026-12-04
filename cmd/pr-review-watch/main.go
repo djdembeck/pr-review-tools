@@ -30,11 +30,22 @@
 // atomically before the first waiting tick and "review-watch: armed" is logged
 // once the baseline is durable, so a caller may start CI concurrently.
 //
+// Window mode (--events --wait-for window --since RFC3339) is a bounded
+// collector for a post-publication window: it keeps every event whose
+// timestamp is at or after --since (from any author, not just the selected
+// responders) and always runs to the full --timeout, so it reports what landed
+// in the window even when every author answered early or none answered. The
+// polling deadline is the inclusive upper bound, so the final read's 30-second
+// grace is I/O budget, not extra collection time. After the polling deadline
+// it performs one fresh, head-bracketed final fetch and reports status
+// "window-complete" with exit 0; a failed or incomplete final fetch is an
+// error, never an empty or successful window.
+//
 // Exit codes legacy mode: 0 = new review comment found; 1 = usage/setup/fetch
 // error; 2 = timed out.
 //
-// Exit codes lifecycle mode: 0 = ready; 1 = setup/fetch/state error; 2 =
-// timed out; 3 = head changed; 4 = PR closed.
+// Exit codes lifecycle mode: 0 = ready or window-complete; 1 =
+// setup/fetch/state error; 2 = timed out; 3 = head changed; 4 = PR closed.
 //
 // Usage:
 //
@@ -42,6 +53,9 @@
 //	    [--trusted-authors <csv>] [--include-self] [--format json|consensus]
 //	pr-review-watch <pr-number> --events --state <path> --head <sha>
 //	    --repo <owner/repo> --authors <csv> [--wait-for all|any]
+//	pr-review-watch <pr-number> --events --state <path> --head <sha>
+//	    --repo <owner/repo> --authors <csv> --wait-for window
+//	    --since 2026-01-01T12:00:00Z --timeout 10m --poll 30s
 package main
 
 import (
@@ -92,15 +106,23 @@ Flags:
   --state <path>          Lifecycle mode: durable state file (created 0600, atomic writes)
   --head <sha>            Lifecycle mode: PR head SHA that reviews must bind to
   --repo <owner/repo>     Lifecycle mode: receiving repository (host still detected from origin)
-  --wait-for all|any      Lifecycle mode: require all selected authors or any one (default: all)
+  --wait-for all|any|window  Lifecycle mode: require all/any selected authors, or collect a time window (default: all)
+  --since <RFC3339>       Window mode: inclusive lower bound on event timestamps (required with --wait-for window)
   --help, -h              Show this help
 
 Lifecycle mode prints one JSON status object on stdout and logs progress to
 stderr. The marker "review-watch: armed" appears once the baseline is durable,
 so CI may start before the reviewers respond.
 
+Window mode (--wait-for window --since RFC3339) collects every event whose
+timestamp is at or after --since and at or before the polling deadline, from
+any author, and runs to the full --timeout; it then does one final
+head-bracketed fetch and reports status "window-complete" with exit 0. A
+failed or incomplete final fetch is an error, not empty. Undated events other
+than pending reviews are skipped with a diagnostic.
+
 Exit codes (legacy):    0 = new review comment found; 1 = usage/setup/fetch error; 2 = timed out.
-Exit codes (lifecycle): 0 = ready; 1 = setup/fetch/state error; 2 = timed out; 3 = head changed; 4 = PR closed.`
+Exit codes (lifecycle): 0 = ready or window-complete; 1 = setup/fetch/state error; 2 = timed out; 3 = head changed; 4 = PR closed.`
 
 func printUsage() {
 	fmt.Fprintln(os.Stderr, usageText)
@@ -231,6 +253,10 @@ type watchOptions struct {
 	head    string
 	repo    string
 	waitFor string
+	// since is the time boundary for window mode; it is parsed to a time
+	// here so an invalid value fails at flag validation, before any API call.
+	since    time.Time
+	sinceSet bool
 }
 
 // parseFlags parses every flag of both modes. It prints the usage error and
@@ -359,13 +385,27 @@ func parseFlags(args []string, pr int) (watchOptions, bool) {
 			if !ok {
 				return opts, false
 			}
-			if v != review.WaitForAll && v != review.WaitForAny {
-				fmt.Fprintf(os.Stderr, "Error: --wait-for must be 'all' or 'any', got '%s'\n", v)
+			if v != review.WaitForAll && v != review.WaitForAny && v != review.WaitForWindow {
+				fmt.Fprintf(os.Stderr, "Error: --wait-for must be 'all', 'any' or 'window', got '%s'\n", v)
 				return opts, false
 			}
 			opts.waitFor = v
 			i++
 			lifecycleFlags = append(lifecycleFlags, "--wait-for")
+		case "--since":
+			v, ok := requiresValue(i, "--since")
+			if !ok {
+				return opts, false
+			}
+			t, err := time.Parse(time.RFC3339, v)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: --since must be an RFC3339 timestamp (e.g. 2026-01-01T12:00:00Z), got '%s'\n", v)
+				return opts, false
+			}
+			opts.since = t
+			opts.sinceSet = true
+			i++
+			lifecycleFlags = append(lifecycleFlags, "--since")
 		default:
 			fmt.Fprintf(os.Stderr, "Error: unknown flag '%s'\n", args[i])
 			printUsage()
@@ -397,6 +437,18 @@ func parseFlags(args []string, pr int) (watchOptions, bool) {
 		// lifecycle selection is the exact --authors set.)
 		fmt.Fprintf(os.Stderr, "Error: %s has no effect in lifecycle mode\n", legacyFlags[0])
 		return opts, false
+	}
+	if opts.events {
+		// --since is the time boundary of a window round; outside window
+		// mode it has no meaning, and window mode cannot run without it.
+		if opts.waitFor == review.WaitForWindow && !opts.sinceSet {
+			fmt.Fprintln(os.Stderr, "Error: --wait-for window requires --since (an RFC3339 time boundary)")
+			return opts, false
+		}
+		if opts.sinceSet && opts.waitFor != review.WaitForWindow {
+			fmt.Fprintln(os.Stderr, "Error: --since is only valid with --wait-for window")
+			return opts, false
+		}
 	}
 	return opts, true
 }
@@ -527,7 +579,7 @@ func runLifecycleMode(opts watchOptions) int {
 	envelope.Platform = platform
 	envelope.Repo = owner + "/" + repo
 
-	backend, err := review.NewEventBackend(platform, owner, repo, opts.pr)
+	backend, err := review.NewEventBackend(platform, owner, repo, opts.pr, opts.waitFor == review.WaitForWindow)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return emitSetupError(envelope, err)
@@ -579,6 +631,7 @@ func lifecycleConfig(opts watchOptions, platform review.Platform, owner, repo st
 		WaitFor:        opts.waitFor,
 		Timeout:        opts.timeout,
 		Poll:           opts.poll,
+		Since:          opts.since,
 		Backend:        backend,
 		Log:            logf,
 	}
@@ -609,7 +662,7 @@ func resolveTargetFromRemote(remote, override string) (string, string, review.Pl
 // lifecycleExitCode maps a lifecycle status onto its documented exit code.
 func lifecycleExitCode(status string) int {
 	switch status {
-	case review.StatusReady:
+	case review.StatusReady, review.StatusWindowComplete:
 		return 0
 	case review.StatusTimeout:
 		return exitTimeout

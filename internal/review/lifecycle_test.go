@@ -1272,3 +1272,463 @@ func TestStateNoCredentialsOnDisk(t *testing.T) {
 		}
 	}
 }
+
+// newWindowTestConfig builds a window-mode lifecycle config on a fake clock.
+// T/P are chosen so the polling loop runs a bounded, known number of ticks
+// (five at the defaults) before the final fetch.
+func newWindowTestConfig(t *testing.T, backend EventBackend, since time.Time, authors ...string) (LifecycleConfig, *fakeClock, string) {
+	t.Helper()
+	cfg, clock, statePath := newTestConfig(t, backend, authors...)
+	cfg.WaitFor = WaitForWindow
+	cfg.Since = since
+	cfg.Timeout = 5 * time.Minute
+	cfg.Poll = time.Minute
+	return cfg, clock, statePath
+}
+
+// windowSince returns a time boundary at a fixed offset from the fake clock
+// origin, so a test can place an event's timestamp relative to the watermark.
+func windowSince(offset time.Duration) time.Time {
+	return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Add(offset)
+}
+
+// TestWindowRunsToFullTimeoutWhenAllRespondEarly proves a window round never
+// exits early: with every selected author answering on the first poll, the
+// round still runs the whole timeout and ends window-complete, not ready.
+func TestWindowRunsToFullTimeoutWhenAllRespondEarly(t *testing.T) {
+	since := windowSince(0)
+	reviews := []Event{submittedReview("r1", "alice", testHead), submittedReview("r2", "bob", testHead)}
+	for i := range reviews {
+		reviews[i].CreatedAt = since.Format(time.RFC3339)
+	}
+	b := &fakeBackend{events: [][]Event{reviews}}
+	cfg, _, _ := newWindowTestConfig(t, b, since, "alice", "bob")
+
+	result, err := RunLifecycle(cfg)
+	if err != nil {
+		t.Fatalf("window round error: %v", err)
+	}
+	if result.Status != StatusWindowComplete {
+		t.Fatalf("status = %q, want window-complete (must not early-exit to ready)", result.Status)
+	}
+	if got, want := result.ElapsedMS, cfg.Timeout.Milliseconds(); got != want {
+		t.Fatalf("elapsed = %dms, want the full %dms", got, want)
+	}
+	if len(result.Responded) != 2 || len(result.Outstanding) != 0 {
+		t.Fatalf("responded=%v outstanding=%v (evidence is still reported)", result.Responded, result.Outstanding)
+	}
+}
+
+// TestWindowNoRepliesCompletesEmpty proves a window with no events in the
+// boundary still completes (not a timeout) with an empty event set.
+func TestWindowNoRepliesCompletesEmpty(t *testing.T) {
+	b := &fakeBackend{}
+	cfg, _, _ := newWindowTestConfig(t, b, windowSince(0), "alice", "bob")
+
+	result, err := RunLifecycle(cfg)
+	if err != nil {
+		t.Fatalf("window round error: %v", err)
+	}
+	if result.Status != StatusWindowComplete {
+		t.Fatalf("status = %q, want window-complete", result.Status)
+	}
+	if len(result.Events) != 0 {
+		t.Fatalf("events = %d, want 0", len(result.Events))
+	}
+	if len(result.Responded) != 0 || len(result.Outstanding) != 2 {
+		t.Fatalf("responded=%v outstanding=%v, want none/both", result.Responded, result.Outstanding)
+	}
+}
+
+// TestWindowLateFinalArrival proves the final head-bracketed fetch captures an
+// event that only appears after the polling deadline, so a late answer in the
+// last poll interval is not lost.
+func TestWindowLateFinalArrival(t *testing.T) {
+	since := windowSince(0)
+	late := Event{ID: "late-comment", Kind: EventKindIssueComment, Author: "alice",
+		CreatedAt: windowSince(4*time.Minute + 59*time.Second).Format(time.RFC3339)}
+	// Five polling fetches return nothing; the sixth (final) fetch carries it.
+	b := &fakeBackend{events: [][]Event{nil, nil, nil, nil, nil, {late}}}
+	cfg, _, _ := newWindowTestConfig(t, b, since, "alice", "bob")
+
+	result, err := RunLifecycle(cfg)
+	if err != nil {
+		t.Fatalf("window round error: %v", err)
+	}
+	if result.Status != StatusWindowComplete {
+		t.Fatalf("status = %q, want window-complete", result.Status)
+	}
+	if len(result.Events) != 1 || result.Events[0].ID != late.ID || result.Events[0].Baseline ||
+		result.Events[0].Binding != BindingStableHead {
+		t.Fatalf("final fetch must credit the new top-level comment as stable-head, got %+v", result.Events)
+	}
+	if len(result.Responded) != 1 || !strings.EqualFold(result.Responded[0], "alice") {
+		t.Fatalf("responded = %v, want alice (late final answer)", result.Responded)
+	}
+}
+
+// TestWindowSinceWatermarkExcludesOldEvents proves the --since watermark, not
+// the baseline, defines inclusion: a fast reply that landed before the
+// watermark is dropped, while one at/after it is kept.
+func TestWindowSinceWatermarkExcludesOldEvents(t *testing.T) {
+	// Watermark at +2m: alice's +1m reply is too old, bob's +3m reply is in.
+	since := windowSince(2 * time.Minute)
+	old := Event{ID: "r1", Kind: EventKindReview, Author: "alice", State: "APPROVED",
+		CommitID: testHead, CreatedAt: windowSince(1 * time.Minute).UTC().Format(time.RFC3339)}
+	in := Event{ID: "r2", Kind: EventKindReview, Author: "bob", State: "APPROVED",
+		CommitID: testHead, CreatedAt: windowSince(3 * time.Minute).UTC().Format(time.RFC3339)}
+	b := &fakeBackend{events: [][]Event{{old, in}}}
+	cfg, _, _ := newWindowTestConfig(t, b, since, "alice", "bob")
+
+	result, err := RunLifecycle(cfg)
+	if err != nil {
+		t.Fatalf("window round error: %v", err)
+	}
+	if result.Status != StatusWindowComplete {
+		t.Fatalf("status = %q, want window-complete", result.Status)
+	}
+	for _, e := range result.Events {
+		if e.ID == "r1" {
+			t.Fatalf("pre-watermark event r1 must be excluded, got %+v", e)
+		}
+	}
+	if len(result.Responded) != 1 || !strings.EqualFold(result.Responded[0], "bob") {
+		t.Fatalf("responded = %v, want only bob (alice's reply predates the watermark)", result.Responded)
+	}
+}
+
+// TestWindowFinalFetchFailureIsError proves an incomplete final observation is
+// an error, never an empty or successful window.
+func TestWindowFinalFetchFailureIsError(t *testing.T) {
+	b := &fakeBackend{}
+	cfg, clock, _ := newWindowTestConfig(t, b, windowSince(0), "alice", "bob")
+	deadline := clock.Now().Add(cfg.Timeout)
+	failure := errors.New("api unavailable")
+	b.onEvents = func(context.Context) error {
+		if !clock.Now().Before(deadline) {
+			return failure
+		}
+		return nil
+	}
+
+	result, err := RunLifecycle(cfg)
+	if !errors.Is(err, failure) {
+		t.Fatalf("expected the final fetch error, got result %+v, error %v", result, err)
+	}
+	if result.Status != StatusError {
+		t.Fatalf("status = %q, want error (not window-complete)", result.Status)
+	}
+	if !strings.Contains(result.Error, "window final fetch") {
+		t.Fatalf("error must name the final fetch: %q", result.Error)
+	}
+}
+
+// TestWindowHeadChangeDuringFinalFetch proves evidence is only reported
+// against the verified exact head: a head move during the final fetch ends the
+// round head-changed.
+func TestWindowHeadChangeDuringFinalFetch(t *testing.T) {
+	for _, stage := range []string{"before", "during"} {
+		t.Run(stage, func(t *testing.T) {
+			b := &fakeBackend{}
+			cfg, clock, _ := newWindowTestConfig(t, b, windowSince(0), "alice", "bob")
+			deadline := clock.Now().Add(cfg.Timeout)
+			moveHead := func() { b.snapshots = []fakeSnapshot{{head: otherHead}} }
+			b.onSnapshot = func(int) {
+				if stage == "before" && !clock.Now().Before(deadline) {
+					moveHead()
+				}
+			}
+			b.onEvents = func(context.Context) error {
+				if stage == "during" && !clock.Now().Before(deadline) {
+					moveHead()
+					b.events = [][]Event{{{ID: "new-head-comment", Kind: EventKindIssueComment,
+						Author: "alice", CreatedAt: deadline.Format(time.RFC3339)}}}
+				}
+				return nil
+			}
+			result, err := RunLifecycle(cfg)
+			if err != nil || result.Status != StatusHeadChanged || result.ObservedHead != otherHead || len(result.Events) != 0 {
+				t.Fatalf("must report the changed head without accepting its comments: result=%+v err=%v", result, err)
+			}
+		})
+	}
+}
+
+func TestWindowFinalReadCanEstablishBaseline(t *testing.T) {
+	since := windowSince(0)
+	comment := Event{ID: "comment", Kind: EventKindIssueComment, Author: "alice", CreatedAt: since.Format(time.RFC3339)}
+	b := &fakeBackend{events: [][]Event{{comment}}}
+	cfg, clock, statePath := newWindowTestConfig(t, b, since, "alice")
+	deadline := clock.Now().Add(cfg.Timeout)
+	b.onEvents = func(context.Context) error {
+		// Let the first snapshot run past the collection deadline. Only the
+		// final read brackets events successfully and persists the baseline.
+		clock.now = deadline
+		return nil
+	}
+	result, err := RunLifecycle(cfg)
+	if err != nil || result.Status != StatusWindowComplete || len(result.Events) != 1 ||
+		!result.Events[0].Baseline || result.Events[0].Binding != BindingNone {
+		t.Fatalf("the first valid observation is a baseline: result=%+v err=%v", result, err)
+	}
+	st, exists, err := LoadState(statePath)
+	if err != nil || !exists || !st.BaselineComplete {
+		t.Fatalf("final baseline must leave a resumable cursor: exists=%v state=%+v err=%v", exists, st, err)
+	}
+}
+
+// TestWindowStateCutoffOnResume proves the normalized --since is part of the
+// round identity: a window cursor cannot be resumed with a different boundary
+// or with a legacy all/any (no boundary) round.
+func TestWindowStateCutoffOnResume(t *testing.T) {
+	since := windowSince(10 * time.Minute)
+	b := &fakeBackend{}
+
+	t.Run("different since is a binding error", func(t *testing.T) {
+		cfg, clock, statePath := newWindowTestConfig(t, b, since, "alice", "bob")
+		cfg.Timeout = time.Minute
+		if _, err := RunLifecycle(cfg); err != nil {
+			t.Fatalf("seed round: %v", err)
+		}
+		resumed := cfg
+		resumed.Since = windowSince(20 * time.Minute)
+		resumed.Now, resumed.Sleep = clock.Now, clock.Sleep
+		_, err := RunLifecycle(resumed)
+		if err == nil || !IsStateError(err) {
+			t.Fatalf("a different --since must be a state binding error, got %v", err)
+		}
+		_ = statePath
+	})
+
+	t.Run("legacy round cannot reuse a window cursor", func(t *testing.T) {
+		cfg, clock, statePath := newWindowTestConfig(t, b, since, "alice", "bob")
+		cfg.Timeout = time.Minute
+		if _, err := RunLifecycle(cfg); err != nil {
+			t.Fatalf("seed round: %v", err)
+		}
+		legacy := cfg
+		legacy.WaitFor = WaitForAll
+		legacy.Since = time.Time{}
+		legacy.Now, legacy.Sleep = clock.Now, clock.Sleep
+		if _, err := RunLifecycle(legacy); err == nil || !IsStateError(err) {
+			t.Fatalf("an all/any round must not reuse a window cursor, got %v", err)
+		}
+		_ = statePath
+	})
+}
+
+// TestWindowAcceptsLegacyV1State proves an old v1 fixture with no since field
+// loads and validates for an all/any round (empty boundary), so the new
+// optional field changes no encoding for existing state.
+func TestWindowAcceptsLegacyV1State(t *testing.T) {
+	b := &fakeBackend{events: [][]Event{{submittedReview("r2", "bob", testHead)}}}
+	cfg, _, statePath := newTestConfig(t, b, "alice", "bob")
+	legacy := fmt.Sprintf(`{
+	  "version":1,"platform":"github","repo":"owner/repo","pr":1,"head":%q,"waitFor":"all",
+	  "authors":["alice","bob"],"baselineComplete":true,"baselineAt":"2026-01-01T00:00:00Z",
+	  "events":[{"id":"r1","kind":"review","author":"alice","state":"APPROVED","commitId":%q,"binding":"commit","baseline":true}],
+	  "seen":{"review:r1":true},"polls":1
+	}`, testHead, testHead)
+	if err := os.WriteFile(statePath, []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write v1 state: %v", err)
+	}
+
+	result, err := RunLifecycle(cfg)
+	if err != nil || result.Status != StatusReady || len(result.Responded) != 2 || len(result.Outstanding) != 0 {
+		t.Fatalf("must retain the recorded reply and resume until bob responds: result=%+v err=%v", result, err)
+	}
+}
+
+// TestWindowFinalReadExcludesEventsAfterDeadline proves the polling deadline,
+// not the final-read grace, bounds the collection window: an event at the
+// deadline is included, and one posted after it is excluded even when the
+// final read returns it.
+func TestWindowFinalReadExcludesEventsAfterDeadline(t *testing.T) {
+	since := windowSince(0)
+	deadline := since.Add(5 * time.Minute)
+	comment := func(id string, at time.Time) Event {
+		return Event{ID: id, Kind: EventKindIssueComment, Author: "alice",
+			CreatedAt: at.UTC().Format(time.RFC3339)}
+	}
+	final := []Event{
+		comment("before-deadline", deadline.Add(-time.Second)),
+		comment("at-deadline", deadline),
+		comment("after-deadline", deadline.Add(time.Second)),
+	}
+	// Five polling fetches see nothing; the sixth (final) fetch carries all
+	// three events.
+	b := &fakeBackend{events: [][]Event{nil, nil, nil, nil, nil, final}}
+	cfg, _, _ := newWindowTestConfig(t, b, since, "alice")
+
+	result, err := RunLifecycle(cfg)
+	if err != nil || result.Status != StatusWindowComplete {
+		t.Fatalf("window round: status=%q err=%v", result.Status, err)
+	}
+	got := map[string]bool{}
+	for _, e := range result.Events {
+		got[e.ID] = true
+	}
+	if !got["before-deadline"] || !got["at-deadline"] {
+		t.Fatalf("in-window events missing from %v", result.Events)
+	}
+	if got["after-deadline"] {
+		t.Fatalf("an event posted after the deadline must be excluded: %v", result.Events)
+	}
+}
+
+// TestWindowDeadlineCancellationRunsFinalRead proves a poll canceled by the
+// window's own deadline is not a third observation failure: after two genuine
+// failures the final read still runs and can complete the window. All/any mode
+// keeps counting the sentinel as a failure.
+func TestWindowDeadlineCancellationRunsFinalRead(t *testing.T) {
+	t.Run("window runs the final read", func(t *testing.T) {
+		since := windowSince(0)
+		late := Event{ID: "late", Kind: EventKindIssueComment, Author: "alice",
+			CreatedAt: since.Add(90 * time.Second).UTC().Format(time.RFC3339)}
+		b := &fakeBackend{events: [][]Event{{late}}}
+		cfg, _, _ := newWindowTestConfig(t, b, since, "alice")
+		calls := 0
+		b.onEvents = func(context.Context) error {
+			calls++
+			switch calls {
+			case 1, 2:
+				return errors.New("transient api failure")
+			case 3:
+				return fmt.Errorf("gh request aborted by round deadline: %w: %w", context.DeadlineExceeded, errRoundDeadline)
+			}
+			return nil
+		}
+		result, err := RunLifecycle(cfg)
+		if err != nil || result.Status != StatusWindowComplete {
+			t.Fatalf("status=%q err=%v; the window deadline must not consume the third failure", result.Status, err)
+		}
+		if calls != 4 {
+			t.Fatalf("event fetch calls = %d, want two failures, the canceled attempt and the final read", calls)
+		}
+		if len(result.Events) != 1 || result.Events[0].ID != late.ID {
+			t.Fatalf("the final read must still collect evidence: %v", result.Events)
+		}
+	})
+
+	t.Run("all mode keeps the failure", func(t *testing.T) {
+		b := &fakeBackend{}
+		cfg, _, _ := newTestConfig(t, b, "alice")
+		calls := 0
+		b.onEvents = func(context.Context) error {
+			calls++
+			switch calls {
+			case 1, 2:
+				return errors.New("transient api failure")
+			case 3:
+				return fmt.Errorf("aborted: %w", errRoundDeadline)
+			}
+			return nil
+		}
+		result, err := RunLifecycle(cfg)
+		if err == nil || result.Status != StatusError || !strings.Contains(err.Error(), "three consecutive") {
+			t.Fatalf("all mode must keep the three-failure rule: result=%+v err=%v", result, err)
+		}
+	})
+}
+
+// TestWindowIncompletePaginationIsError proves a truncated GitHub read makes
+// the final read fail instead of reporting window-complete.
+func TestWindowIncompletePaginationIsError(t *testing.T) {
+	backend := githubEventBackend{owner: "o", repo: "r", pr: 1, strictPagination: true}
+	backend.runGHFn = func(_ context.Context, args []string, _ time.Duration) (string, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "headRefOid"):
+			return `{"data":{"repository":{"pullRequest":{"headRefOid":"` + testHead + `","state":"OPEN"}}}}`, nil
+		case strings.Contains(joined, "reviews(first"):
+			return githubReviewsPage("", true, "r1"), nil
+		default:
+			return "", fmt.Errorf("unexpected gh call: %s", joined)
+		}
+	}
+	cfg, _, _ := newWindowTestConfig(t, backend, windowSince(0), "alice")
+	cfg.Timeout = time.Minute
+	cfg.Poll = time.Minute
+
+	result, err := RunLifecycle(cfg)
+	if err == nil || result.Status != StatusError {
+		t.Fatalf("a truncated final read must be an error, got status=%q err=%v", result.Status, err)
+	}
+	if !strings.Contains(result.Error, "window final fetch") || !strings.Contains(result.Error, "observation incomplete") {
+		t.Fatalf("error must name the incomplete final fetch: %q", result.Error)
+	}
+}
+
+// TestWindowResumeKeepsSavedEvidencePastCutoff proves a shorter resumed window
+// never reclassifies evidence already saved in the cursor, even when its
+// timestamp falls past the new deadline.
+func TestWindowResumeKeepsSavedEvidencePastCutoff(t *testing.T) {
+	since := windowSince(0)
+	saved := Event{ID: "saved", Kind: EventKindIssueComment, Author: "alice",
+		CreatedAt: windowSince(8 * time.Minute).UTC().Format(time.RFC3339)}
+	b := &fakeBackend{events: [][]Event{{saved}}}
+	cfg, clock, statePath := newWindowTestConfig(t, b, since, "alice")
+	clock.now = windowSince(time.Minute)
+	cfg.Timeout = time.Minute
+	cfg.Poll = time.Minute
+
+	st := NewState(StateBinding{
+		Platform: PlatformGitHub, Repo: "owner/repo", PR: 1, Head: testHead,
+		WaitFor: WaitForWindow, Authors: []string{"alice"},
+		Since: since.UTC().Format(time.RFC3339Nano),
+	}, nil, clock.Now())
+	st.BaselineComplete = true
+	st.BaselineAt = clock.Now().UTC().Format(time.RFC3339Nano)
+	st.Events = []Event{saved}
+	st.Seen = map[string]bool{saved.Key(): true}
+	if err := SaveState(statePath, st, clock.Now()); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+
+	result, err := RunLifecycle(cfg)
+	if err != nil || result.Status != StatusWindowComplete {
+		t.Fatalf("resumed window: status=%q err=%v", result.Status, err)
+	}
+	if len(result.Events) != 1 || result.Events[0].ID != saved.ID {
+		t.Fatalf("saved evidence must survive a shorter resumed cutoff: %v", result.Events)
+	}
+}
+
+// TestWindowUndatedEventPolicy proves a pending review without a submission
+// time is skipped silently, while any other undated or unparseable event is
+// skipped with one diagnostic per round instead of being dropped silently or
+// treated as dated.
+func TestWindowUndatedEventPolicy(t *testing.T) {
+	since := windowSince(0)
+	pending := Event{ID: "p1", Kind: EventKindReview, Author: "alice", State: ReviewStatePending}
+	undated := Event{ID: "c1", Kind: EventKindIssueComment, Author: "alice"}
+	unparseable := Event{ID: "c2", Kind: EventKindIssueComment, Author: "alice", CreatedAt: "not-a-time"}
+	inWindow := Event{ID: "c3", Kind: EventKindIssueComment, Author: "alice",
+		CreatedAt: since.Add(30 * time.Second).UTC().Format(time.RFC3339)}
+	b := &fakeBackend{events: [][]Event{{pending, undated, unparseable, inWindow}}}
+	cfg, _, _ := newWindowTestConfig(t, b, since, "alice")
+	cfg.Timeout = time.Minute
+	cfg.Poll = time.Minute
+	var logs []string
+	cfg.Log = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+
+	result, err := RunLifecycle(cfg)
+	if err != nil || result.Status != StatusWindowComplete {
+		t.Fatalf("window round: status=%q err=%v", result.Status, err)
+	}
+	if len(result.Events) != 1 || result.Events[0].ID != inWindow.ID {
+		t.Fatalf("only the dated in-window event belongs in the result: %v", result.Events)
+	}
+	skipped := 0
+	for _, line := range logs {
+		if strings.Contains(line, "Skipped") {
+			skipped++
+		}
+		if strings.Contains(line, " p1 ") {
+			t.Fatalf("a pending review must be skipped without a diagnostic: %q", line)
+		}
+	}
+	if skipped != 2 {
+		t.Fatalf("want one diagnostic each for the undated and unparseable events, got %d: %v", skipped, logs)
+	}
+}
